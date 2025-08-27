@@ -1,0 +1,393 @@
+// App.tsx
+import React, { useMemo, useState } from 'react';
+import {
+  SafeAreaView,
+  ScrollView,
+  StatusBar,
+  View,
+  Text,
+  TextInput,
+  Button,
+  ActivityIndicator,
+} from 'react-native';
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
+
+/* -----------------------------------------------------------------------------
+  MOCK API (inline)
+----------------------------------------------------------------------------- */
+type Todo = { id: string; title: string; done: boolean };
+type User = { id: string; name: string };
+type NotificationsSummary = { unreadCount: number };
+
+let DB_TODOS: Todo[] = [
+  { id: '1', title: 'Learn React Query', done: false },
+  { id: '2', title: 'Ship awesome app', done: false },
+];
+let DB_USER: User = { id: 'u1', name: 'Senior Dev' };
+let DB_NOTIFS: NotificationsSummary = { unreadCount: 3 };
+
+const wait = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    const t = setTimeout(resolve, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+async function apiListTodos(signal?: AbortSignal): Promise<Todo[]> {
+  await wait(300, signal);
+  return DB_TODOS.map(t => ({ ...t }));
+}
+async function apiGetTodo(id: string, signal?: AbortSignal): Promise<Todo> {
+  await wait(250, signal);
+  const t = DB_TODOS.find(x => x.id === id);
+  if (!t) throw new Error('Todo not found');
+  return { ...t };
+}
+async function apiCreateTodo(title: string): Promise<Todo> {
+  await wait(300);
+  const todo = { id: String(Date.now()), title, done: false };
+  DB_TODOS = [todo, ...DB_TODOS];
+  return todo;
+}
+async function apiToggleTodo(id: string): Promise<Todo> {
+  await wait(250);
+  DB_TODOS = DB_TODOS.map(t => (t.id === id ? { ...t, done: !t.done } : t));
+  const updated = DB_TODOS.find(t => t.id === id)!;
+  return { ...updated };
+}
+async function apiMe(signal?: AbortSignal): Promise<User> {
+  await wait(220, signal);
+  return { ...DB_USER };
+}
+async function apiNotifications(signal?: AbortSignal): Promise<NotificationsSummary> {
+  await wait(200, signal);
+  return { ...DB_NOTIFS };
+}
+
+/* -----------------------------------------------------------------------------
+  QUERY CLIENT (defaults)
+----------------------------------------------------------------------------- */
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 10_000,
+      gcTime: 10 * 60_000,
+      retry: 1,
+      refetchOnMount: true,
+      refetchOnWindowFocus: true, // harmless in RN; useful on web
+    },
+    mutations: {
+      retry: 0,
+    },
+  },
+});
+
+/* -----------------------------------------------------------------------------
+  QUERY KEYS (namespaced factory)
+----------------------------------------------------------------------------- */
+const qk = {
+  todos: {
+    all: () => ['todos'] as const,
+    byId: (id: string) => ['todo', id] as const,
+  },
+  user: {
+    me: () => ['user', 'me'] as const,
+  },
+  notifications: {
+    summary: () => ['notifications', 'summary'] as const,
+  },
+};
+
+/* -----------------------------------------------------------------------------
+  CUSTOM HOOK: useDashboardData (MULTI-QUERY BEST PRACTICE)
+  - parallel queries: todos, me, notifications
+  - dependent query: todoDetails (enabled by selectedId)
+  - combined loading/error
+  - mutations with targeted invalidation
+----------------------------------------------------------------------------- */
+function useDashboardData(selectedId: string | null) {
+  const qc = useQueryClient();
+
+  // TODOS list (sorted: undone first). Keep previous data during refetch.
+  const todosQuery = useQuery({
+    queryKey: qk.todos.all(),
+    queryFn: ({ signal }) => apiListTodos(signal),
+    select: (list) => list.slice().sort((a, b) => Number(a.done) - Number(b.done)),
+    placeholderData: prev => prev,
+  });
+
+  // CURRENT USER
+  const meQuery = useQuery({
+    queryKey: qk.user.me(),
+    queryFn: ({ signal }) => apiMe(signal),
+    placeholderData: prev => prev,
+  });
+
+  // NOTIFICATIONS SUMMARY
+  const notifQuery = useQuery({
+    queryKey: qk.notifications.summary(),
+    queryFn: ({ signal }) => apiNotifications(signal),
+    placeholderData: prev => prev,
+  });
+
+  // DEPENDENT: selected todo details (only when id exists)
+  const todoDetailsQuery = useQuery({
+    queryKey: selectedId ? qk.todos.byId(selectedId) : ['todo', null],
+    queryFn: ({ signal }) => apiGetTodo(selectedId!, signal),
+    enabled: !!selectedId, // <- best practice for dependent queries
+  });
+
+  // MUTATIONS (targeted invalidation)
+  const createTodoMutation = useMutation({
+    mutationFn: (title: string) => apiCreateTodo(title),
+    onSuccess: (created) => {
+      // toast/analytics go here
+      console.log('Created todo:', created);
+      // Targeted invalidation: refresh list only
+      qc.invalidateQueries({ queryKey: qk.todos.all() });
+    },
+  });
+
+  const toggleTodoMutation = useMutation({
+    mutationFn: (id: string) => apiToggleTodo(id),
+    // optimistic update + rollback for snappy UX
+    onMutate: async (id: string) => {
+      await qc.cancelQueries({ queryKey: qk.todos.all() });
+      const prev = qc.getQueryData<Todo[]>(qk.todos.all());
+      qc.setQueryData<Todo[]>(qk.todos.all(), (old = []) =>
+        old.map(t => (t.id === id ? { ...t, done: !t.done } : t)),
+      );
+      // Also update details cache if it’s open
+      const dKey = qk.todos.byId(id);
+      const prevDetail = qc.getQueryData<Todo>(dKey);
+      if (prevDetail) {
+        qc.setQueryData<Todo>(dKey, { ...prevDetail, done: !prevDetail.done });
+      }
+      return { prev, prevDetail };
+    },
+    onError: (_e, id, ctx) => {
+      if (ctx?.prev) qc.setQueryData(qk.todos.all(), ctx.prev);
+      if (ctx?.prevDetail) qc.setQueryData(qk.todos.byId(id as string), ctx.prevDetail);
+    },
+    onSettled: (_d, _e, id) => {
+      // Keep server as source of truth
+      qc.invalidateQueries({ queryKey: qk.todos.all() });
+      if (id) qc.invalidateQueries({ queryKey: qk.todos.byId(id as string) });
+    },
+  });
+
+  // PUBLIC API: actions
+  const createTodo = (title: string, onSuccess?: (t: Todo) => void) =>
+    createTodoMutation.mutate(title, {
+      onSuccess: (created) => {
+        onSuccess?.(created);
+        qc.invalidateQueries({ queryKey: qk.todos.all() });
+      },
+    });
+
+  const toggleTodo = (id: string, onSuccess?: (t: Todo) => void) =>
+    toggleTodoMutation.mutate(id, {
+      onSuccess: (updated) => {
+        onSuccess?.(updated);
+        // onSettled already invalidates; this is just illustrative
+      },
+    });
+
+  // COMBINED STATE (best practice for multi-queries)
+  const isLoadingAny = todosQuery.isLoading || meQuery.isLoading || notifQuery.isLoading;
+  const isFetchingAny = todosQuery.isFetching || meQuery.isFetching || notifQuery.isFetching;
+  const firstError =
+    (todosQuery.error as Error) ||
+    (meQuery.error as Error) ||
+    (notifQuery.error as Error) ||
+    (todoDetailsQuery.error as Error) ||
+    null;
+
+  // Utilities for screens
+  const refetchAll = () =>
+    Promise.all([todosQuery.refetch(), meQuery.refetch(), notifQuery.refetch()]);
+  const invalidateAll = () => {
+    qc.invalidateQueries({ queryKey: qk.todos.all() });
+    qc.invalidateQueries({ queryKey: qk.user.me() });
+    qc.invalidateQueries({ queryKey: qk.notifications.summary() });
+  };
+
+  return {
+    // data
+    todos: todosQuery.data ?? [],
+    me: meQuery.data ?? null,
+    notifications: notifQuery.data ?? null,
+    todoDetails: todoDetailsQuery.data ?? null,
+
+    // combined states
+    isLoadingAny,
+    isFetchingAny,
+    errorAny: firstError,
+
+    // actions
+    createTodo,
+    toggleTodo,
+
+    // flags for buttons/spinners
+    creating: createTodoMutation.isPending,
+    toggling: toggleTodoMutation.isPending,
+
+    // utils
+    refetchAll,
+    invalidateAll,
+  };
+}
+
+/* -----------------------------------------------------------------------------
+  UI
+----------------------------------------------------------------------------- */
+function DashboardScreen() {
+  const [title, setTitle] = useState('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // ONE hook powers many widgets via multi-queries
+  const {
+    todos,
+    me,
+    notifications,
+    todoDetails,
+    isLoadingAny,
+    isFetchingAny,
+    errorAny,
+    createTodo,
+    toggleTodo,
+    creating,
+    toggling,
+    refetchAll,
+    invalidateAll,
+  } = useDashboardData(selectedId);
+
+  const headerRight = useMemo(
+    () => (isFetchingAny ? ' (refreshing…)' : ''),
+    [isFetchingAny],
+  );
+
+  return (
+    <View style={{ gap: 16 }}>
+      <Text style={{ fontSize: 22, fontWeight: '800' }}>
+        Dashboard{headerRight}
+      </Text>
+
+      {/* Top widgets from parallel queries */}
+      <View style={{ flexDirection: 'row', gap: 12 }}>
+        <View style={{ padding: 12, borderWidth: 1, borderColor: '#eee', borderRadius: 8 }}>
+          <Text style={{ fontWeight: '700' }}>User</Text>
+          {me ? <Text>{me.name}</Text> : <Text>—</Text>}
+        </View>
+        <View style={{ padding: 12, borderWidth: 1, borderColor: '#eee', borderRadius: 8 }}>
+          <Text style={{ fontWeight: '700' }}>Notifications</Text>
+          <Text>Unread: {notifications?.unreadCount ?? 0}</Text>
+        </View>
+      </View>
+
+      {/* Actions controlling ALL queries */}
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <Button title="Refetch all" onPress={() => refetchAll()} />
+        <Button title="Invalidate all" onPress={() => invalidateAll()} />
+      </View>
+
+      {/* Create todo */}
+      <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+        <TextInput
+          value={title}
+          onChangeText={setTitle}
+          placeholder="New todo title"
+          style={{
+            flex: 1,
+            borderWidth: 1,
+            borderColor: '#ddd',
+            padding: 10,
+            borderRadius: 8,
+          }}
+        />
+        <Button
+          title={creating ? 'Adding…' : 'Add'}
+          disabled={creating}
+          onPress={() => {
+            const trimmed = title.trim();
+            if (!trimmed) return;
+            createTodo(trimmed, (created) => console.log('Screen onSuccess (create):', created));
+            setTitle('');
+          }}
+        />
+      </View>
+
+      {/* Loading/error */}
+      {isLoadingAny && (
+        <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+          <ActivityIndicator />
+          <Text>Loading…</Text>
+        </View>
+      )}
+      {errorAny && <Text style={{ color: 'crimson' }}>{errorAny.message}</Text>}
+
+      {/* Todos list */}
+      <View style={{ padding: 10, borderWidth: 1, borderColor: '#eee', borderRadius: 8 }}>
+        {todos.map((t) => (
+          <View
+            key={t.id}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 6 }}
+          >
+            <Button
+              title={t.done ? '✅' : '⬜️'}
+              disabled={toggling}
+              onPress={() => toggleTodo(t.id, (u) => console.log('Screen onSuccess (toggle):', u))}
+            />
+            <Text
+              style={{ fontSize: 16, textDecorationLine: t.done ? 'line-through' : 'none' }}
+              onPress={() => setSelectedId(t.id)}
+            >
+              {t.title}
+            </Text>
+          </View>
+        ))}
+      </View>
+
+      {/* Dependent query details */}
+      <View style={{ padding: 12, borderWidth: 1, borderColor: '#eee', borderRadius: 8 }}>
+        <Text style={{ fontWeight: '700' }}>Selected Todo Details</Text>
+        {selectedId ? (
+          todoDetails ? (
+            <Text>{JSON.stringify(todoDetails)}</Text>
+          ) : (
+            <Text>Loading details…</Text>
+          )
+        ) : (
+          <Text>Tap a todo title to load details</Text>
+        )}
+      </View>
+
+      <Text style={{ color: '#666' }}>{isFetchingAny ? 'Background refreshing…' : 'Idle'}</Text>
+    </View>
+  );
+}
+
+/* -----------------------------------------------------------------------------
+  Root App
+----------------------------------------------------------------------------- */
+export default function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <StatusBar barStyle="dark-content" />
+      <SafeAreaView style={{ flex: 1 }}>
+        <ScrollView contentContainerStyle={{ padding: 16 }}>
+          <DashboardScreen />
+        </ScrollView>
+      </SafeAreaView>
+    </QueryClientProvider>
+  );
+}

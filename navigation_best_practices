@@ -1,0 +1,274 @@
+1) Centralize screen names (static imports everywhere)
+
+src/navigation/routes.ts
+
+// All screen names in one place
+export const AuthScreens = {
+  Welcome: 'Welcome',
+  Signup: 'Signup',
+  Login: 'Login',
+  ForgotPassword: 'ForgotPassword',
+  ForgotPasswordVerification: 'ForgotPasswordVerification',
+  PasswordReset: 'PasswordReset',
+  AuthSuccess: 'AuthSuccess',
+} as const;
+
+export const OnboardingScreens = {
+  SignupVerification: 'SignupVerification',
+  AddPassword: 'AddPassword',
+  FoodSelection: 'FoodSelection',
+  MonthlyOrders: 'MonthlyOrders',
+  OnboardingSuccess: 'OnboardingSuccess',
+} as const;
+
+export const AppScreens = {
+  HomeTabs: 'HomeTabs',
+} as const;
+
+// Unions for convenience
+export type AuthScreenName = typeof AuthScreens[keyof typeof AuthScreens];
+export type OnboardingScreenName = typeof OnboardingScreens[keyof typeof OnboardingScreens];
+export type AppScreenName = typeof AppScreens[keyof typeof AppScreens];
+
+
+
+
+
+
+
+
+
+
+2) Strongly-typed param lists
+
+src/navigation/types.ts
+
+import { AuthScreens, OnboardingScreens, AppScreens } from './routes';
+
+export type AuthStackParamList = {
+  [typeof AuthScreens.Welcome]: undefined;
+  [typeof AuthScreens.Signup]: { referrer?: string } | undefined;
+  [typeof AuthScreens.Login]: undefined;
+  [typeof AuthScreens.ForgotPassword]: undefined;
+  [typeof AuthScreens.ForgotPasswordVerification]: { email: string };
+  [typeof AuthScreens.PasswordReset]: { email: string } | undefined;
+  [typeof AuthScreens.AuthSuccess]: undefined;
+};
+
+export type OnboardingStackParamList = {
+  [typeof OnboardingScreens.SignupVerification]: { email: string };
+  [typeof OnboardingScreens.AddPassword]: undefined;
+  [typeof OnboardingScreens.FoodSelection]: undefined;
+  [typeof OnboardingScreens.MonthlyOrders]: undefined;
+  [typeof OnboardingScreens.OnboardingSuccess]: undefined;
+};
+
+export type AppStackParamList = {
+  [typeof AppScreens.HomeTabs]: undefined;
+};
+
+
+
+
+
+
+
+
+3) Navigation Service (navigate from stores/sagas)
+
+src/navigation/NavigationService.ts
+
+import { createNavigationContainerRef, StackActions } from '@react-navigation/native';
+import { AppStackParamList } from './types';
+
+export const navigationRef = createNavigationContainerRef<any>();
+
+export function navigate(name: string, params?: object) {
+  if (navigationRef.isReady()) {
+    navigationRef.navigate(name as never, params as never);
+  }
+}
+
+export function resetTo(routeName: string, params?: object) {
+  if (navigationRef.isReady()) {
+    navigationRef.reset({
+      index: 0,
+      routes: [{ name: routeName as never, params: params as never }],
+    });
+  }
+}
+
+export function push(name: string, params?: object) {
+  if (navigationRef.isReady()) {
+    navigationRef.dispatch(StackActions.push(name, params));
+  }
+}
+
+
+
+
+
+
+
+
+4) Root navigator with stable flows
+
+src/navigation/RootNavigator.tsx
+
+import React, { useMemo } from 'react';
+import { NavigationContainer } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { navigationRef } from './NavigationService';
+
+import { AuthScreens, OnboardingScreens, AppScreens } from './routes';
+import { AuthStackParamList, OnboardingStackParamList, AppStackParamList } from './types';
+import useAuthStore from '../store/authStore';
+
+// screens...
+import WelcomeScreen from '../screens/auth/WelcomeScreen';
+import SignupScreen from '../screens/auth/SignupScreen';
+import LoginScreen from '../screens/auth/LoginScreen';
+import ForgotPasswordScreen from '../screens/auth/ForgotPassword';
+import ForgotPasswordVerificationScreen from '../screens/auth/ForgotPasswordVerificationScreen';
+import PasswordResetScreen from '../screens/auth/PasswordResetScreen';
+import SuccessScreen from '../screens/auth/SuccessScreen';
+import SignupVerificationScreen from '../screens/auth/SignupVerificationScreen';
+import AddPasswordScreen from '../screens/auth/AddPasswordScreen';
+import FoodSelectionScreen from '../screens/auth/FoodSelectionScreen';
+import MonthlyOrders from '../screens/auth/MonthlyOrders';
+import HomeTabs from './HomeTabs';
+
+const AuthStack = createNativeStackNavigator<AuthStackParamList>();
+const OnboardingStack = createNativeStackNavigator<OnboardingStackParamList>();
+const AppStack = createNativeStackNavigator<AppStackParamList>();
+
+function AuthFlow() {
+  return (
+    <AuthStack.Navigator screenOptions={{ headerShown: false }}>
+      <AuthStack.Screen name={AuthScreens.Welcome} component={WelcomeScreen} />
+      <AuthStack.Screen name={AuthScreens.Signup} component={SignupScreen} />
+      <AuthStack.Screen name={AuthScreens.Login} component={LoginScreen} />
+      <AuthStack.Screen name={AuthScreens.ForgotPassword} component={ForgotPasswordScreen} />
+      <AuthStack.Screen name={AuthScreens.ForgotPasswordVerification} component={ForgotPasswordVerificationScreen} />
+      <AuthStack.Screen name={AuthScreens.PasswordReset} component={PasswordResetScreen} />
+      <AuthStack.Screen
+        name={AuthScreens.AuthSuccess}
+        component={SuccessScreen}
+        options={{ gestureEnabled: false }}
+      />
+    </AuthStack.Navigator>
+  );
+}
+
+function OnboardingFlow() {
+  return (
+    <OnboardingStack.Navigator screenOptions={{ headerShown: false }}>
+      <OnboardingStack.Screen name={OnboardingScreens.SignupVerification} component={SignupVerificationScreen} />
+      <OnboardingStack.Screen name={OnboardingScreens.AddPassword} component={AddPasswordScreen} />
+      <OnboardingStack.Screen name={OnboardingScreens.FoodSelection} component={FoodSelectionScreen} />
+      <OnboardingStack.Screen name={OnboardingScreens.MonthlyOrders} component={MonthlyOrders} />
+      <OnboardingStack.Screen
+        name={OnboardingScreens.OnboardingSuccess}
+        component={SuccessScreen}
+        options={{ gestureEnabled: false }}
+      />
+    </OnboardingStack.Navigator>
+  );
+}
+
+function AppFlow() {
+  return (
+    <AppStack.Navigator screenOptions={{ headerShown: false }}>
+      <AppStack.Screen name={AppScreens.HomeTabs} component={HomeTabs} />
+    </AppStack.Navigator>
+  );
+}
+
+export default function RootNavigator() {
+  const { registrationStep, isAuthenticated, isLoading } = useAuthStore();
+
+  // decide which flow to show (adjust logic to your app)
+  const flow: 'auth' | 'onboarding' | 'app' = useMemo(() => {
+    if (isLoading) return 'auth'; // or a SplashScreen stack if you prefer
+    if (!isAuthenticated) return 'auth';
+    if (registrationStep && registrationStep < 6) return 'onboarding';
+    return 'app';
+  }, [isLoading, isAuthenticated, registrationStep]);
+
+  return (
+    <NavigationContainer ref={navigationRef}>
+      {flow === 'auth' && <AuthFlow />}
+      {flow === 'onboarding' && <OnboardingFlow />}
+      {flow === 'app' && <AppFlow />}
+    </NavigationContainer>
+  );
+}
+
+
+
+
+
+
+
+
+
+5) Using the static names (examples)
+
+Navigate from a screen:
+
+import { AuthScreens, AppScreens } from '../navigation/routes';
+import { useNavigation } from '@react-navigation/native';
+import type { StackNavigationProp } from '@react-navigation/stack';
+import type { AuthStackParamList } from '../navigation/types';
+
+type Nav = StackNavigationProp<AuthStackParamList>;
+
+const Comp = () => {
+  const navigation = useNavigation<Nav>();
+  return (
+    // ...
+    // navigation.navigate(AuthScreens.Signup, { referrer: 'cta' })
+    // navigation.reset({ index: 0, routes: [{ name: AppScreens.HomeTabs }] })
+  );
+};
+
+
+
+
+Navigate from a store/saga:
+
+import { AppScreens } from '../navigation/routes';
+import { resetTo } from '../navigation/NavigationService';
+
+resetTo(AppScreens.HomeTabs);
+
+
+
+
+
+6) (Optional) Deep linking config
+
+src/navigation/linking.ts
+
+import { LinkingOptions } from '@react-navigation/native';
+import { AuthStackParamList } from './types';
+import { AuthScreens } from './routes';
+
+export const linking: LinkingOptions<AuthStackParamList> = {
+  prefixes: ['myapp://', 'https://myapp.example.com'],
+  config: {
+    screens: {
+      [AuthScreens.Welcome]: '',
+      [AuthScreens.Login]: 'login',
+      [AuthScreens.Signup]: 'signup',
+      [AuthScreens.PasswordReset]: 'reset',
+    },
+  },
+};
+
+
+
+
+
+
+
